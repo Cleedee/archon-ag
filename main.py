@@ -1,5 +1,5 @@
-"""
-Existe uma série de regras que deve se seguir pra calcular as posições de mesa.
+﻿"""
+Regras de emparceiramento VTES.
 
  * R1 No pair of players repeat their predator-prey relationship. This is mandatory.
  * R2 No pair of players share a table through all three rounds, when possible.
@@ -12,488 +12,498 @@ Existe uma série de regras que deve se seguir pra calcular as posições de mes
  * R9 No pair of players repeat the same relative position group[^], when possible.
 """
 
-import collections
-import random
-import functools
-import itertools
-import copy
+from __future__ import annotations
 
-from prettytable import PrettyTable
+import collections
+import copy
+import itertools
+import random
+from dataclasses import dataclass, field
+from typing import Any
 
 MAX_SCORE = 1000
 PENALTY_R1 = 500
 PENALTY_R2 = 250
-PENALTY_R3 = 150 # Penalidade para uma mesa ter 4 jogadores
-PENALTY_R3_INDIV = 75 # Penalidade para um jogador individual participar de mesas não-5VPs
-PENALTY_R4 = 100
+PENALTY_R3 = 150  # Penalidade para uma mesa ter 4 jogadores
+PENALTY_R3_INDIV = 75  # Penalidade para um jogador individual participar de mesas nao-5VPs
+PENALTY_R4 = 40
 PENALTY_R5_R9 = 50
+PENALTY_R7 = 20
 
-class Cromossomo:
-    def __init__(self, contexto, cromossomo) -> None:
-        self.cromossomo = cromossomo
-        self.contexto = contexto
-        self.aptidao = None
-    
-    def avaliar(self):
-        self.aptidao = self.contexto.fitness_function(self.cromossomo)
-
-    def __lt__(self, outro):
-        return self.aptidao < outro.aptidao
-
-    def __eq__(self, outro, /) -> bool:
-        return self.aptidao == outro.aptidao
-
-    def __repr__(self) -> str:
-        return f'<Cromossomo aptidao: {self.aptidao} mesas: {self.cromossomo}>'
+Mesa = list[str]
+Rodada = list[Mesa]
 
 
-mesa1 = [
-    "Thyago",
-    "Max",
-    "João",
-    "Lucas",
-    "Igor"
-]
-
-mesa2 = [
-    "David",
-    "Ximas",
-    "Airlan",
-    "Iago",
-    "Samuel"
-]
-
-rodada1 = [mesa1, mesa2 ]
-
-jogadores = mesa1 + mesa2
-
-def refazer_mesas(lista_jogadores, tamanhos_mesas):
-    index = 0
-    slices = []
-    for i in tamanhos_mesas:
-        slices.append((index, index + i))
-        index += i
-    return [lista_jogadores[x:y] for x,y in slices]
-
-def obter_presa(jogador, mesa):
+def obter_presa(jogador: str, mesa: Mesa) -> str:
     posicao = mesa.index(jogador)
     numero_jogadores = len(mesa)
-    if posicao == 3 and numero_jogadores == 4:
-        return mesa[0]
-    if posicao == 4 and numero_jogadores == 5:
+    if numero_jogadores < 2:
+        return jogador
+    if posicao == numero_jogadores - 1:
         return mesa[0]
     return mesa[posicao + 1]
 
-class ContextoProblema():
 
-    def __init__(self, jogadores) -> None:
-        self.jogadores = jogadores
-        self.populacao = []
-        self.historico_torneio = collections.defaultdict(dict)
-        self.fitness_function = functools.partial(
-            calcular_aptidao,
-            historico_torneio=self.historico_torneio
-        )
+def calcular_tamanhos_mesas(num_jogadores: int) -> list[int]:
+    if num_jogadores < 0:
+        raise ValueError("num_jogadores deve ser >= 0")
+    if num_jogadores == 0:
+        return []
+    if num_jogadores < 4:
+        return [num_jogadores]
+    num_mesas = (num_jogadores + 4) // 5  # ceil(num_jogadores/5)
+    base = num_jogadores // num_mesas
+    resto = num_jogadores % num_mesas
+    # distribui tamanhos o mais proximo possivel (4s e 5s quando possivel)
+    tamanhos = [base] * num_mesas
+    for i in range(resto):
+        tamanhos[i] += 1
+    # garante minimo 4 quando ha mais de uma mesa (evita mesas 3/2 por divisao estranha)
+    tamanhos.sort()
+    i = 0
+    j = len(tamanhos) - 1
+    while i < j and tamanhos[i] < 4:
+        delta = min(4 - tamanhos[i], tamanhos[j] - 4)
+        if delta <= 0:
+            j -= 1
+            continue
+        tamanhos[i] += delta
+        tamanhos[j] -= delta
+        if tamanhos[j] <= 4:
+            j -= 1
+        if tamanhos[i] >= 4:
+            i += 1
+    tamanhos.sort(reverse=True)
+    return tamanhos
+
+
+def refazer_mesas(lista_jogadores: list[str], tamanhos_mesas: list[int]) -> Rodada:
+    index = 0
+    mesas: Rodada = []
+    for tamanho in tamanhos_mesas:
+        mesas.append(lista_jogadores[index:index + tamanho])
+        index += tamanho
+    return mesas
+
+
+def pares_da_mesa(mesa: Mesa) -> list[tuple[str, str]]:
+    return [tuple(sorted(par)) for par in itertools.combinations(mesa, 2)]
+
+
+@dataclass
+class Cromossomo:
+    contexto: "ContextoProblema"
+    cromossomo: Rodada
+    aptidao: int | None = None
+
+    def avaliar(self) -> int:
+        self.aptidao = self.contexto.fitness_function(self.cromossomo)
+        return self.aptidao
+
+    def __lt__(self, outro: "Cromossomo") -> bool:
+        return (self.aptidao or 0) < (outro.aptidao or 0)
+
+    def __eq__(self, outro: object) -> bool:
+        if not isinstance(outro, Cromossomo):
+            return NotImplemented
+        return self.aptidao == outro.aptidao
+
+    def __repr__(self) -> str:
+        return f"<Cromossomo aptidao={self.aptidao} mesas={self.cromossomo}>"
+
+
+class ContextoProblema:
+    def __init__(self, jogadores: list[str], seed: int | None = None) -> None:
+        self.jogadores = list(jogadores)
+        self.populacao: list[Cromossomo] = []
+        self.historico_torneio: dict[str, Any] = {}
+        self.rng = random.Random(seed)
+        self.fitness_function = self.calcular_aptidao
 
     @property
-    def tamanho_populacao(self):
+    def tamanho_populacao(self) -> int:
         return len(self.populacao)
 
-    def selecionar(self):
-        individuo_1 = self.populacao[random.randint(0, self.tamanho_populacao - 1)]
-        individuo_2 = self.populacao[random.randint(0, self.tamanho_populacao - 1)]
-        return individuo_1 if individuo_1 > individuo_2 else individuo_2
+    def selecionar(self) -> Cromossomo:
+        # torneio binario
+        a = self.rng.choice(self.populacao)
+        b = self.rng.choice(self.populacao)
+        return a if (a.aptidao or 0) >= (b.aptidao or 0) else b
 
-    def avaliar(self):
+    def avaliar(self) -> None:
         for ind in self.populacao:
             ind.avaliar()
 
     def encontrar_filho_mais_apto(self) -> Cromossomo:
-        candidatos = sorted(self.populacao)
-        return max(candidatos)
+        return max(self.populacao, key=lambda c: c.aptidao if c.aptidao is not None else -10**9)
 
-    def criar_populacao_inicial(self, tamanho_populacao):
-        total = len(self.jogadores)
-        num_mesas = round(total / 5)
+    def criar_populacao_inicial(self, tamanho_populacao: int) -> None:
+        tamanhos = calcular_tamanhos_mesas(len(self.jogadores))
         self.populacao = []
         for _ in range(tamanho_populacao):
-            random.shuffle(self.jogadores)
-            mesas = []
-            for _ in range(num_mesas):
-                mesas.append([])
-            num_mesa = 0
-            for j in self.jogadores:
-                mesas[num_mesa].append(j)
-                num_mesa += 1
-                if num_mesa + 1 > num_mesas:
-                    num_mesa = 0
+            embaralhados = self.jogadores[:]
+            self.rng.shuffle(embaralhados)
+            mesas = refazer_mesas(embaralhados, tamanhos)
             self.populacao.append(Cromossomo(self, mesas))
 
-    def inicializar_historico_posicoes_baixas(self):
-        posicoes_baixa_transferencia_contagem = collections.defaultdict(dict)
-        jogadores = self.historico_torneio.get('jogadores',[])
-        for jogador_id in jogadores: # Assumindo num_total_jogadores definido
-            posicoes_baixa_transferencia_contagem[jogador_id] = {'pos1_count': 0, 'pos2_count': 0, 'pos3_count': 0}
-        # Adiciona as posições das rodadas anteriores ao histórico (se houver)
-        for rodada_passada in self.historico_torneio.get('historico_rodadas', []):
-            for mesa in rodada_passada:
-                for i, jogador_id in enumerate(mesa):
-                    posicao_atual = i + 1 # Posição 1 a 5
-                    if posicao_atual == 1:
-                        posicoes_baixa_transferencia_contagem[jogador_id]['pos1_count'] += 1
-                    elif posicao_atual == 2:
-                        posicoes_baixa_transferencia_contagem[jogador_id]['pos2_count'] += 1
-                    elif posicao_atual == 3:
-                        posicoes_baixa_transferencia_contagem[jogador_id]['pos3_count'] += 1
-        self.historico_torneio['historico_posicoes_baixas'] = posicoes_baixa_transferencia_contagem
-
-    def inicializar_contagem_vezes_juntos(self):
-        contagem_mesas_juntos = collections.defaultdict(int)
-        for rodada in self.historico_torneio['historico_rodadas']:
+    def inicializar_historico_posicoes_baixas(self) -> None:
+        posicoes = {j: {"pos1_count": 0, "pos2_count": 0, "pos3_count": 0} for j in self.jogadores}
+        for rodada in self.historico_torneio.get("historico_rodadas", []):
             for mesa in rodada:
-                todos_pares = list(itertools.combinations(mesa, 2))
-                for par in todos_pares:
-                    par = (min(par), max(par))
-                    contagem_mesas_juntos[par] += 1
-        self.historico_torneio['pares_em_mesa_contagem'] = contagem_mesas_juntos
+                for i, jogador_id in enumerate(mesa):
+                    posicao_atual = i + 1
+                    if posicao_atual == 1:
+                        posicoes[jogador_id]["pos1_count"] += 1
+                    elif posicao_atual == 2:
+                        posicoes[jogador_id]["pos2_count"] += 1
+                    elif posicao_atual == 3:
+                        posicoes[jogador_id]["pos3_count"] += 1
+        self.historico_torneio["historico_posicoes_baixas"] = posicoes
 
-    def criar_historico_torneio(self, rodadas_anteriores):
-        self.historico_torneio['jogadores'] = self.jogadores
-        self.historico_torneio['historico_rodadas'] = rodadas_anteriores
-        self.historico_torneio['mesas_nao_5vps_por_jogador'] = {
-            jogador: 0
-            for jogador in jogadores
-        }
-        contagem_mesas_nao_5vps_jogador = self.historico_torneio.get('mesas_nao_5vps_por_jogador', {})
-        for rodada in self.historico_torneio.get('historico_rodadas',[]):
+    def inicializar_contagem_vezes_juntos(self) -> None:
+        contagem: dict[tuple[str, str], int] = collections.defaultdict(int)
+        for rodada in self.historico_torneio.get("historico_rodadas", []):
+            for mesa in rodada:
+                for par in pares_da_mesa(mesa):
+                    contagem[par] += 1
+        self.historico_torneio["pares_em_mesa_contagem"] = dict(contagem)
+
+    def criar_historico_torneio(self, rodadas_anteriores: list[Rodada]) -> None:
+        self.historico_torneio["jogadores"] = list(self.jogadores)
+        self.historico_torneio["historico_rodadas"] = copy.deepcopy(rodadas_anteriores)
+        contagem_mesas_nao_5vps_jogador = {jogador: 0 for jogador in self.jogadores}
+        for rodada in self.historico_torneio.get("historico_rodadas", []):
             for mesa in rodada:
                 if len(mesa) == 4:
                     for jogador in mesa:
-                        contagem_mesas_nao_5vps_jogador[jogador] += 1
-        self.historico_torneio['mesas_nao_5vps_por_jogador'] = contagem_mesas_nao_5vps_jogador
+                        if jogador in contagem_mesas_nao_5vps_jogador:
+                            contagem_mesas_nao_5vps_jogador[jogador] += 1
+        self.historico_torneio["mesas_nao_5vps_por_jogador"] = contagem_mesas_nao_5vps_jogador
         self.inicializar_historico_posicoes_baixas()
         self.inicializar_contagem_vezes_juntos()
 
-    # o cromossomo é uma rodada (lista de mesas)
-    def crossover_baseado_em_mesa(self, pai1, pai2):
-        # https://www.baeldung.com/cs/ga-pmx-operator
-        tamanhos_mesas_pai1 = list(map(len, pai1.cromossomo))
-        tamanhos_mesas_pai2 = list(map(len, pai2.cromossomo))
+    def crossover_baseado_em_mesa(self, pai1: Cromossomo, pai2: Cromossomo) -> tuple[Cromossomo, Cromossomo]:
+        tamanhos_mesas_pai1 = [len(m) for m in pai1.cromossomo]
+        tamanhos_mesas_pai2 = [len(m) for m in pai2.cromossomo]
         mesao1 = list(itertools.chain.from_iterable(pai1.cromossomo))
         mesao2 = list(itertools.chain.from_iterable(pai2.cromossomo))
         size = len(mesao1)
-        mesao_crianca1 = [None] * size
-        mesao_crianca2 = [None] * size
-        ponto_corte1, ponto_corte2 = sorted(random.sample(range(size), 2))
+        if size < 2:
+            c1 = Cromossomo(self, copy.deepcopy(pai1.cromossomo))
+            c2 = Cromossomo(self, copy.deepcopy(pai2.cromossomo))
+            c1.avaliar(); c2.avaliar()
+            return c1, c2
 
-        if ponto_corte1 > ponto_corte2:
-            ponto_corte1, ponto_corte2 = ponto_corte2, ponto_corte1
+        mesao_crianca1: list[str | None] = [None] * size
+        mesao_crianca2: list[str | None] = [None] * size
+        ponto_corte1, ponto_corte2 = sorted(self.rng.sample(range(size), 2))
 
-        # Copia os segmentos centrais
         for i in range(ponto_corte1, ponto_corte2):
             mesao_crianca1[i] = mesao2[i]
             mesao_crianca2[i] = mesao1[i]
 
-        # Cria os mapas do mapeamento
-        # key: valor do segmento original, value: valor do segmento do outro pai
         mapeamento1 = {mesao2[i]: mesao1[i] for i in range(ponto_corte1, ponto_corte2)}
         mapeamento2 = {mesao1[i]: mesao2[i] for i in range(ponto_corte1, ponto_corte2)}
-        
-        # preenche as posições restantes para crianca1
-        for i in range(size):
-            if i < ponto_corte1 or i >= ponto_corte2:
-                valor_corrente = mesao1[i]
-                # siga a cadeia de mapeamento até encontrar um valor que NÃO esteja no segmento copiado do outro pai
-                while valor_corrente in mesao_crianca1[ponto_corte1:ponto_corte2]:
-                    valor_corrente = mapeamento1[valor_corrente]
-                mesao_crianca1[i] = valor_corrente
 
-        # Preenche as posições restantes para child2
-        for i in range(size):
-            if i < ponto_corte1 or i >= ponto_corte2:
-                valor_corrente = mesao2[i]
-                while valor_corrente in mesao_crianca2[ponto_corte1:ponto_corte2]:
-                    valor_corrente = mapeamento2[valor_corrente]
-                mesao_crianca2[i] = valor_corrente
+        def preencher(mesao_base: list[str], filho: list[str | None], mapeamento: dict[str, str]) -> None:
+            segmento = set(filho[ponto_corte1:ponto_corte2])
+            for i in range(size):
+                if filho[i] is not None:
+                    continue
+                valor_corrente = mesao_base[i]
+                # evita loop infinito em caso de ciclo degenerado
+                visto: set[str] = set()
+                while valor_corrente in segmento and valor_corrente not in visto:
+                    visto.add(valor_corrente)
+                    valor_corrente = mapeamento.get(valor_corrente, valor_corrente)
+                if valor_corrente in segmento:
+                    # fallback: pega primeiro valor nao usado
+                    usados = {v for v in filho if v is not None}
+                    for cand in mesao_base:
+                        if cand not in usados:
+                            valor_corrente = cand
+                            break
+                filho[i] = valor_corrente
 
-            
-        mesas_crianca_1 = refazer_mesas(mesao_crianca1, tamanhos_mesas_pai1)
-        mesas_crianca_2 = refazer_mesas(mesao_crianca2, tamanhos_mesas_pai2)
-        crianca1 = Cromossomo(self, mesas_crianca_1)
+        preencher(mesao1, mesao_crianca1, mapeamento1)
+        preencher(mesao2, mesao_crianca2, mapeamento2)
+
+        # sanity check: garante permutacao valida
+        def validar_mesao(mesao: list[str | None], base: list[str]) -> list[str]:
+            faltando = [x for x in base if x not in mesao]
+            usados: set[str] = set()
+            resultado: list[str] = []
+            for v in mesao:
+                if v is None or v in usados:
+                    resultado.append(faltando.pop(0) if faltando else base[0])
+                else:
+                    resultado.append(v)
+                    usados.add(v)
+            # completa se algo ficou estranho
+            if sorted(resultado) != sorted(base):
+                resultado = base[:]
+            return resultado
+
+        m1 = validar_mesao(mesao_crianca1, mesao1)
+        m2 = validar_mesao(mesao_crianca2, mesao2)
+
+        crianca1 = Cromossomo(self, refazer_mesas(m1, tamanhos_mesas_pai1))
+        crianca2 = Cromossomo(self, refazer_mesas(m2, tamanhos_mesas_pai2))
         crianca1.avaliar()
-        crianca2 = Cromossomo(self, mesas_crianca_2)
         crianca2.avaliar()
         return crianca1, crianca2
 
-
-    # o cromossomo é uma rodada (lista de mesas)
-    def mutacao_troca_interna(self, cromossomo, taxa_mutacao):
-        novo_cromossomo = [mesa[:] for mesa in cromossomo.cromossomo] # cria uma cópia
-        if random.uniform(0, 1) >= taxa_mutacao:
-            filho = Cromossomo(self, novo_cromossomo)
-            filho.avaliar()
-            return filho
-        # escolhe aleatoriamente uma mesa
-        idx_mesa = random.randrange(len(novo_cromossomo))
-        mesa_selecionada = novo_cromossomo[idx_mesa]
-        # se a mesa tiver pelo menos 2 jogadores, troca dois aleatoriamente
-        if len(mesa_selecionada) >= 2:
-            pos1, pos2 = random.sample(range(len(mesa_selecionada)), 2)
-            mesa_selecionada[pos1], mesa_selecionada[pos2] = mesa_selecionada[pos2], mesa_selecionada[pos1]
-        filho = Cromossomo(self, novo_cromossomo)
+    def mutacao_troca_interna(self, cromossomo: Cromossomo, taxa_mutacao: float) -> Cromossomo:
+        novo = [mesa[:] for mesa in cromossomo.cromossomo]
+        if self.rng.random() < taxa_mutacao:
+            mesas_candidatas = [m for m in novo if len(m) >= 2]
+            if mesas_candidatas:
+                mesa = self.rng.choice(mesas_candidatas)
+                i, j = self.rng.sample(range(len(mesa)), 2)
+                mesa[i], mesa[j] = mesa[j], mesa[i]
+        filho = Cromossomo(self, novo)
         filho.avaliar()
         return filho
 
-# o cromossomo é uma rodada (lista de mesas)
-def mutacao_troca_inter_mesas(cromossomo):
-    novo_cromossomo = [mesa[:] for mesa in cromossomo] # cria cópia
-    # Garante que há pelo menos duas mesas
-    if len(novo_cromossomo) < 2:
-        return novo_cromossomo
-    # escolhe duas mesas diferentes aleatoriamente
-    idx_mesa1, idx_mesa2 = random.sample(range(len(novo_cromossomo)), 2)
-    mesa1 = novo_cromossomo[idx_mesa1]
-    mesa2 = novo_cromossomo[idx_mesa2]
-    # Se ambas as mesas tiverem jogadores, troca um jogador de cada
-    if mesa1 and mesa2:
-        idx_jogador1 = random.randrange(len(mesa1))
-        idx_jogador2 = random.randrange(len(mesa2))
-        jogador1 = mesa1[idx_jogador1]
-        jogador2 = mesa2[idx_jogador2]
-        mesa1[idx_jogador1] = jogador2
-        mesa2[idx_jogador2] = jogador1
-    return novo_cromossomo
+    def mutacao_troca_inter_mesas(self, cromossomo: Cromossomo, taxa_mutacao: float) -> Cromossomo:
+        novo = [mesa[:] for mesa in cromossomo.cromossomo]
+        if self.rng.random() < taxa_mutacao and len(novo) >= 2:
+            idx1, idx2 = self.rng.sample(range(len(novo)), 2)
+            mesa1, mesa2 = novo[idx1], novo[idx2]
+            if mesa1 and mesa2:
+                i1 = self.rng.randrange(len(mesa1))
+                i2 = self.rng.randrange(len(mesa2))
+                mesa1[i1], mesa2[i2] = mesa2[i2], mesa1[i1]
+        filho = Cromossomo(self, novo)
+        filho.avaliar()
+        return filho
 
-def pmx(pai1, pai2):
-    # https://www.baeldung.com/cs/ga-pmx-operator
-    if random.uniform(0, 1) >= 0.5:
-        return pai1, pai2
-    tamanhos_mesas = list(map(len, pai1))
-    pai1 = list(itertools.chain.from_iterable(pai1))
-    pai2 = list(itertools.chain.from_iterable(pai2))
-    size = len(pai1)
-    cut1, cut2 = sorted(random.sample(range(size+1), 2))
-    offspring1 = [0] * len(pai1)
-    offspring2 = [0] * len(pai1)
-    # Copy the middle section from `parent1`
-    offspring1[cut1:cut2] = pai1[cut1:cut2]
-    offspring2[cut1:cut2] = pai2[cut1:cut2]
+    def calcular_aptidao(self, emparceiramento_candidato: Rodada) -> int:
+        score = MAX_SCORE
+        score -= penalidade_r1(emparceiramento_candidato, self.historico_torneio)
+        score -= penalidade_r2(emparceiramento_candidato, self.historico_torneio)
+        score -= penalidade_r3(emparceiramento_candidato, self.historico_torneio)
+        score -= penalidade_r4(emparceiramento_candidato, self.historico_torneio)
+        score -= penalidade_r5(emparceiramento_candidato, self.historico_torneio)
+        score -= penalidade_r7(emparceiramento_candidato, self.historico_torneio)
+        score -= penalidade_r8(emparceiramento_candidato, self.historico_torneio)
+        return score
 
-    # Copy the rest from `parent2`, resolving conflicts
-    for i in (*range(0,cut1), *range(cut2,len(pai1))):
-        candidate = pai2[i]
-        while candidate in pai1[cut1:cut2]:  # handle successive mappings
-            candidate = pai2[pai1.index(candidate)]
-        offspring1[i] = candidate
-        
-    # Copy the rest from `parent2`, resolving conflicts
-    for i in (*range(0,cut1), *range(cut2,len(pai1))):
-        candidate = pai1[i]
-        while candidate in pai2[cut1:cut2]:  # handle successive mappings
-            candidate = pai1[pai2.index(candidate)]
-        offspring2[i] = candidate
-    
-    offspring1 = refazer_mesas(offspring1, tamanhos_mesas)
-    offspring2 = refazer_mesas(offspring2, tamanhos_mesas)
-    return offspring1, offspring2
+def _historico_rodadas(historico_torneio: dict[str, Any]) -> list[Rodada]:
+    return historico_torneio.get("historico_rodadas", [])
 
 
-def penalidade_r1(emparceiramento_candidato, historico_torneio):
-    # R1: Relação Predador-Presa Repetida (Penalidade Rígida)
+def penalidade_r1(emparceiramento_candidato: Rodada, historico_torneio: dict[str, Any]) -> int:
+    # R1: Relacao Predador-Presa Repetida (Penalidade Rigida)
     score = 0
-    relacoes_predador_presa_vistas = set()
-    historico_rodadas = historico_torneio['historico_rodadas']
-
-    for rodada in historico_rodadas:
+    relacoes_vistas: set[tuple[str, str]] = set()
+    for rodada in _historico_rodadas(historico_torneio):
         for mesa in rodada:
             for jogador in mesa:
-                par_relacao = (jogador, obter_presa(jogador, mesa))
-                relacoes_predador_presa_vistas.add(par_relacao)
+                relacoes_vistas.add((jogador, obter_presa(jogador, mesa)))
     for mesa in emparceiramento_candidato:
         for jogador in mesa:
-            par_relacao = (jogador, obter_presa(jogador, mesa))
-            if par_relacao in relacoes_predador_presa_vistas:
+            if (jogador, obter_presa(jogador, mesa)) in relacoes_vistas:
                 score += PENALTY_R1
     return score
 
-def penalidade_r2(emparceiramento_candidato, historico_torneio):
-    # R2: Par de jogadores na mesma mesa em todas as 3 rodadas
+
+def penalidade_r2(emparceiramento_candidato: Rodada, historico_torneio: dict[str, Any]) -> int:
+    # R2: Par de jogadores na mesma mesa repetidamente (desejavel evitar; forte)
     penalidade = 0
-    pares_em_mesa_contagem_global = historico_torneio.get('pares_em_mesa_contagem', {})
-    pares_contagem_temp = pares_em_mesa_contagem_global.copy()
+    pares_contagem = collections.Counter(historico_torneio.get("pares_em_mesa_contagem", {}))
     for mesa in emparceiramento_candidato:
-        todos_pares = list(itertools.combinations(mesa,2))
-        for par in todos_pares:
-            par = (min(par), max(par))
-            pares_contagem_temp[par] += 1
-    for par, contagem in pares_contagem_temp.items():
-        if contagem > 1:
+        for par in pares_da_mesa(mesa):
+            pares_contagem[par] += 1
+    for _, contagem in pares_contagem.items():
+        if contagem >= 3:
             penalidade += PENALTY_R2
-    # print('Penalidade R2 (contagem):', pares_contagem_temp)
     return penalidade
 
-def penalidade_r3(emparceiramento_candidato, historico_torneio):
-    # R3: VPs distribuídos equitativamente
-    # Contadores para esta rodada
-    score = 0
-    mesas_4_jogadores_na_rodada = 0
 
-    # Dicionário para acompanhar quantas mesas não-5VPs cada jogador participou ao longo do torneio
-    # {jogador_id: contagem_mesas_nao_5vps}
-    contagem_mesas_nao_5vps_jogador = historico_torneio.get('mesas_nao_5vps_por_jogador', {})
+def penalidade_r3(emparceiramento_candidato: Rodada, historico_torneio: dict[str, Any]) -> int:
+    # R3: VPs distribuidos equitativamente (mesas 4 e distribuicao entre jogadores)
+    score = 0
+    contagem_mesas_nao_5vps = copy.deepcopy(historico_torneio.get("mesas_nao_5vps_por_jogador", {}))
+    mesas_4 = 0
     for mesa in emparceiramento_candidato:
-        tamanho_mesa = len(mesa)
-        if tamanho_mesa == 4:
-            mesas_4_jogadores_na_rodada += 1
-            # para cada jogador nesta mesa de 4 jogadores, incremente o contador
+        if len(mesa) == 4:
+            mesas_4 += 1
             for jogador in mesa:
-                contagem_mesas_nao_5vps_jogador[jogador] += 1
-    # Aplica penalidades para a quantidade de mesas não-5VPs na rodada atual
-    score += mesas_4_jogadores_na_rodada * PENALTY_R3
-    # Aplica penalidades para jogadores que participam demais de mesas não-5VPs
-    for jogador, count in contagem_mesas_nao_5vps_jogador.items():
-        if count > 0:
-            score += count * PENALTY_R3_INDIV
-    historico_torneio['mesas_nao_5vps_por_jogador'] = contagem_mesas_nao_5vps_jogador
+                contagem_mesas_nao_5vps[jogador] = contagem_mesas_nao_5vps.get(jogador, 0) + 1
+    score += mesas_4 * PENALTY_R3
+    for _, count in contagem_mesas_nao_5vps.items():
+        if count > 1:
+            score += PENALTY_R3_INDIV * (count - 1)
     return score
 
-def penalidade_r4(emparceiramento_candidato, historico_torneio):
-    # R4 No pair of players share a table more often than necessary.
+
+def penalidade_r4(emparceiramento_candidato: Rodada, historico_torneio: dict[str, Any]) -> int:
+    # R4: Nao repetir pares mais do que necessario
     penalidade = 0
-    pares_em_mesa_contagem_global = historico_torneio.get('pares_em_mesa_contagem', {})
-    # Criar uma cópia temporária para adicionar a rodada atual e calcular penalidade
-    pares_contagem_temp = pares_em_mesa_contagem_global.copy()
-    # Iterar sobre as mesas do emparceiramento CANDIDATO (rodada atual)
+    pares_contagem = collections.Counter(historico_torneio.get("pares_em_mesa_contagem", {}))
     for mesa in emparceiramento_candidato:
-        for par in itertools.combinations(mesa, 2):
-            par = (min(par), max(par))
-            pares_contagem_temp[par] = pares_contagem_temp.get(par, 0) + 1
-    # Penalidade para R4
-    P4_Excesso_Uma_Vez = 40
-    P4_Excesso_Duas_Vezes = 100
-    for par, contagem in pares_contagem_temp.items():
-        if contagem >= 3:
-            penalidade += P4_Excesso_Duas_Vezes
-        elif contagem == 2:
-            penalidade += P4_Excesso_Uma_Vez
-        else:
-            pass
+        for par in pares_da_mesa(mesa):
+            pares_contagem[par] += 1
+    for _, contagem in pares_contagem.items():
+        if contagem == 2:
+            penalidade += PENALTY_R4
+        elif contagem >= 3:
+            penalidade += PENALTY_R4 * 3
     return penalidade
 
 
-def penalidade_r5(emparceiramento_candidato, historico_torneio):
-    # R5: Jogador não senta na quinta posição mais de uma vez
+def penalidade_r5(emparceiramento_candidato: Rodada, historico_torneio: dict[str, Any]) -> int:
+    # R5: Jogador nao senta na quinta posicao mais de uma vez
     score = 0
-    contagem_posicao_5 = collections.defaultdict(int)
-    historico_rodadas = historico_torneio['historico_rodadas']
-    rodadas = historico_rodadas[:]
-    rodadas.append(emparceiramento_candidato)
-    for rodada in rodadas:
+    contagem_posicao_5 = collections.Counter()
+    for rodada in _historico_rodadas(historico_torneio):
         for mesa in rodada:
-            if len(mesa) == 5:
+            if len(mesa) >= 5:
                 contagem_posicao_5[mesa[4]] += 1
+    for mesa in emparceiramento_candidato:
+        if len(mesa) >= 5:
+            contagem_posicao_5[mesa[4]] += 1
     for _, contagem in contagem_posicao_5.items():
         if contagem > 1:
-            score += PENALTY_R5_R9 * (contagem -1)
+            score += PENALTY_R5_R9 * (contagem - 1)
     return score
 
-def penalidade_r8(emparceiramento_candidato, historico_torneio):
+
+def penalidade_r7(emparceiramento_candidato: Rodada, historico_torneio: dict[str, Any]) -> int:
+    # R7: Jogador nao joga na mesma posicao de assento, se possivel
     score = 0
-    posicoes_baixa_transferencia_contagem = copy.deepcopy(historico_torneio['historico_posicoes_baixas'])
-     # Adiciona as posições do emparceiramento *candidato* (rodada atual)
+    contagens: dict[str, dict[int, int]] = {j: {} for j in historico_torneio.get("jogadores", [])}
+    for rodada in _historico_rodadas(historico_torneio):
+        for mesa in rodada:
+            for i, jogador in enumerate(mesa, start=1):
+                contagens.setdefault(jogador, {})
+                contagens[jogador][i] = contagens[jogador].get(i, 0) + 1
     for mesa in emparceiramento_candidato:
-        for i, jogador_id in enumerate(mesa):
-            posicao_atual = i + 1 # Posição 1 a 5
-            if posicao_atual == 1:
-                posicoes_baixa_transferencia_contagem[jogador_id]['pos1_count'] += 1
-            elif posicao_atual == 2:
-                posicoes_baixa_transferencia_contagem[jogador_id]['pos2_count'] += 1
-            elif posicao_atual == 3:
-                posicoes_baixa_transferencia_contagem[jogador_id]['pos3_count'] += 1
-
-    # Calcula a penalidade para R8
-    P8_P1 = 10 # Peso para sentar múltiplas vezes na Posição 1
-    P8_P2 = 5 # Peso para sentar múltiplas vezes na Posição 2
-    P8_P3 = 1 # Peso para sentar múltiplas vezes na Posição 3
-
-    for jogador_id, counts in posicoes_baixa_transferencia_contagem.items():
-        if counts['pos1_count'] > 1:
-            score += P8_P1 * (counts['pos1_count'] - 1)
-        if counts['pos2_count'] > 1:
-            score += P8_P2 * (counts['pos2_count'] - 1)
-        if counts['pos3_count'] > 1:
-            score += P8_P3 * (counts['pos3_count'] - 1)
-
-    # --- Fim do cálculo R8 ---
-
-    return score
-
-def calcular_aptidao(emparceiramento_candidato, historico_torneio):
-    score = MAX_SCORE
-    historico_rodadas = copy.deepcopy(historico_torneio['historico_rodadas'])
-
-
-    # R1: Relação Predador-Presa Repetida (Penalidade Rígida)
-    score -= penalidade_r1(emparceiramento_candidato, historico_torneio)
-
-    # R2: Par de jogadores na mesma mesa em todas as 3 rodadas
-    score -= penalidade_r2(emparceiramento_candidato, historico_torneio)
-
-    # R3: VPs distribuídos equitativamente
-    score -= penalidade_r3(emparceiramento_candidato, historico_torneio)
-
-    score -= penalidade_r4(emparceiramento_candidato, historico_torneio)
-
-    # R5: Jogador não senta na quinta posição mais de uma vez
-    score -= penalidade_r5(emparceiramento_candidato, historico_torneio)
-
-    score -= penalidade_r8(emparceiramento_candidato, historico_torneio)
-
+        for i, jogador in enumerate(mesa, start=1):
+            contagens.setdefault(jogador, {})
+            contagens[jogador][i] = contagens[jogador].get(i, 0) + 1
+    for _, pos_counts in contagens.items():
+        for _, count in pos_counts.items():
+            if count > 1:
+                score += PENALTY_R7 * (count - 1)
     return score
 
 
-def algoritmo_genetico():
-    # criação da população inicial
-    # realizar primeira avaliação
-    # enquanto t < t final repita
-    #   1 - selecionar individuos
-    #   2 - realizar cruzamentos
-    #   3 - provocar mutações controladas
-    #   4 - avaliar população
-    # escolher melhor solução2
-    contexto = ContextoProblema(jogadores)
-    contexto.criar_populacao_inicial(100)
-    print('Rodada inicial:', rodada1)
-   
-    contexto.criar_historico_torneio([rodada1])
+def penalidade_r8(emparceiramento_candidato: Rodada, historico_torneio: dict[str, Any]) -> int:
+    # R8: Starting transfers distribuidas equitativamente (posicoes 1-3)
+    score = 0
+    posicoes = copy.deepcopy(historico_torneio.get("historico_posicoes_baixas", {}))
+    for jogador in historico_torneio.get("jogadores", []):
+        posicoes.setdefault(jogador, {"pos1_count": 0, "pos2_count": 0, "pos3_count": 0})
+    for mesa in emparceiramento_candidato:
+        for i, jogador_id in enumerate(mesa, start=1):
+            registro = posicoes.setdefault(jogador_id, {"pos1_count": 0, "pos2_count": 0, "pos3_count": 0})
+            if i == 1:
+                registro["pos1_count"] += 1
+            elif i == 2:
+                registro["pos2_count"] += 1
+            elif i == 3:
+                registro["pos3_count"] += 1
+    p1, p2, p3 = 10, 5, 1
+    for _, counts in posicoes.items():
+        if counts["pos1_count"] > 1:
+            score += p1 * (counts["pos1_count"] - 1)
+        if counts["pos2_count"] > 1:
+            score += p2 * (counts["pos2_count"] - 1)
+        if counts["pos3_count"] > 1:
+            score += p3 * (counts["pos3_count"] - 1)
+    return score
+
+def algoritmo_genetico(
+    jogadores: list[str],
+    rodadas_anteriores: list[Rodada] | None = None,
+    tamanho_populacao: int = 100,
+    geracoes: int = 30,
+    taxa_mutacao_interna: float = 0.3,
+    taxa_mutacao_inter: float = 0.2,
+    seed: int | None = None,
+    verbose: bool = False,
+) -> Cromossomo:
+    contexto = ContextoProblema(jogadores, seed=seed)
+    contexto.criar_populacao_inicial(tamanho_populacao)
+    contexto.criar_historico_torneio(rodadas_anteriores or [])
     contexto.avaliar()
 
-    for geracao in range(10):
-        print(f'Resultado: [{geracao}] {contexto.encontrar_filho_mais_apto()}')
-        #print('Geração:', geracao)
-        nova_populacao = []
-        while len(nova_populacao) < 100:
+    melhor_global = copy.deepcopy(contexto.encontrar_filho_mais_apto())
+    for geracao in range(geracoes):
+        if verbose:
+            print(f"Geracao {geracao}: melhor={melhor_global.aptidao}")
+        nova_populacao: list[Cromossomo] = [copy.deepcopy(melhor_global)]  # elitismo
+        while len(nova_populacao) < tamanho_populacao:
             pai = contexto.selecionar()
             mae = contexto.selecionar()
             filho1, filho2 = contexto.crossover_baseado_em_mesa(pai, mae)
-            f1 = contexto.mutacao_troca_interna(filho1, 0.3)
-            f2 = contexto.mutacao_troca_interna(filho2, 0.3)
-            nova_populacao.append(f1)
-            nova_populacao.append(f2)
-
+            filho1 = contexto.mutacao_troca_interna(filho1, taxa_mutacao_interna)
+            filho1 = contexto.mutacao_troca_inter_mesas(filho1, taxa_mutacao_inter)
+            filho2 = contexto.mutacao_troca_interna(filho2, taxa_mutacao_interna)
+            filho2 = contexto.mutacao_troca_inter_mesas(filho2, taxa_mutacao_inter)
+            nova_populacao.append(filho1)
+            if len(nova_populacao) < tamanho_populacao:
+                nova_populacao.append(filho2)
         contexto.populacao = nova_populacao
         contexto.avaliar()
-    resultado = contexto.encontrar_filho_mais_apto()
-    print(f'Resultado: [Final] {resultado}')
-    print(f'penalidade_r1:', penalidade_r1(resultado.cromossomo, contexto.historico_torneio))
-    print(f'penalidade_r2:', penalidade_r2(resultado.cromossomo, contexto.historico_torneio))
-    print(f'penalidade_r3:', penalidade_r3(resultado.cromossomo, contexto.historico_torneio))
-    print(f'penalidade_r4:', penalidade_r4(resultado.cromossomo, contexto.historico_torneio))
-    print(f'penalidade_r5:', penalidade_r5(resultado.cromossomo, contexto.historico_torneio))
-    print(f'penalidade_r8:', penalidade_r8(resultado.cromossomo, contexto.historico_torneio))
-    return 0
+        melhor_geracao = contexto.encontrar_filho_mais_apto()
+        if (melhor_geracao.aptidao or 0) > (melhor_global.aptidao or 0):
+            melhor_global = copy.deepcopy(melhor_geracao)
+
+    if verbose:
+        print(f"Resultado final: {melhor_global}")
+        print("penalidade_r1:", penalidade_r1(melhor_global.cromossomo, contexto.historico_torneio))
+        print("penalidade_r2:", penalidade_r2(melhor_global.cromossomo, contexto.historico_torneio))
+        print("penalidade_r3:", penalidade_r3(melhor_global.cromossomo, contexto.historico_torneio))
+        print("penalidade_r4:", penalidade_r4(melhor_global.cromossomo, contexto.historico_torneio))
+        print("penalidade_r5:", penalidade_r5(melhor_global.cromossomo, contexto.historico_torneio))
+        print("penalidade_r7:", penalidade_r7(melhor_global.cromossomo, contexto.historico_torneio))
+        print("penalidade_r8:", penalidade_r8(melhor_global.cromossomo, contexto.historico_torneio))
+    return melhor_global
+
+
+def _demo() -> None:
+    mesa1 = ["Thyago", "Max", "Joao", "Lucas", "Igor"]
+    mesa2 = ["David", "Ximas", "Airlan", "Iago", "Samuel"]
+    rodada1 = [mesa1, mesa2]
+    jogadores = mesa1 + mesa2
+    resultado = algoritmo_genetico(jogadores, [rodada1], geracoes=20, seed=42, verbose=True)
+    print(resultado)
+
 
 if __name__ == "__main__":
-    algoritmo_genetico()
-    #main()
-    # mostrar_populacao_inicial()
+    _demo()
+
+def gerar_rodada(
+    jogadores: list[str],
+    rodadas_anteriores: list[Rodada] | None = None,
+    **kwargs: Any,
+) -> Rodada:
+    """Gera uma rodada considerando o historico de rodadas anteriores."""
+    resultado = algoritmo_genetico(jogadores, rodadas_anteriores=rodadas_anteriores, **kwargs)
+    return resultado.cromossomo
+
+
+def gerar_emparceiramentos_torneio(
+    jogadores: list[str],
+    numero_rodadas: int = 3,
+    rodadas_anteriores: list[Rodada] | None = None,
+    seed: int | None = None,
+    **kwargs: Any,
+) -> list[Rodada]:
+    """Gera emparceiramentos sequenciais para um torneio de 2 ou 3 rodadas.
+
+    Cada rodada gerada e adicionada ao historico usado pela proxima.
+    """
+    if numero_rodadas not in (2, 3):
+        raise ValueError("numero_rodadas deve ser 2 ou 3")
+    historico = copy.deepcopy(rodadas_anteriores or [])
+    rodadas: list[Rodada] = []
+    for i in range(numero_rodadas):
+        rodada_seed = None if seed is None else seed + i
+        rodada = gerar_rodada(jogadores, historico, seed=rodada_seed, **kwargs)
+        rodadas.append(rodada)
+        historico.append(copy.deepcopy(rodada))
+    return rodadas
